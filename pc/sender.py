@@ -574,6 +574,15 @@ def main() -> None:
             print(f"usbmux: {e}")
         return
 
+    # Only one sender at a time: two would keep stealing the iPad connection from each other.
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        lock.bind(("127.0.0.1", 50505))
+        lock.listen(1)
+    except OSError:
+        print("iPad Monitor sender is already running in another window. Close this one.")
+        return
+
     # Reconnect forever: cable unplugged, iPad locked or app in background, laptop asleep,
     # Apple's USB service restarting... Print each problem once, not every retry.
     last_msg = None
