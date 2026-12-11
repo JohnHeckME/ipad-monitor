@@ -39,7 +39,9 @@ PORT = 5050
 MSG_FRAME = 1
 MSG_TOUCH = 2
 MSG_ACK = 3     # iPad -> PC: finished with one frame
-MSG_HELLO = 4   # iPad -> PC: app supports acks
+MSG_HELLO = 4   # iPad -> PC: app supports acks (payload: version; 2+ = H.264 too)
+MSG_H264 = 5    # PC -> iPad: one H.264 access unit, Annex B
+MSG_KEYFRAME = 6  # iPad -> PC: decoder lost sync, please send a keyframe
 MAX_IN_FLIGHT = 2  # frames sent but not yet shown; bounds latency to ~2 frames
 _HDR = struct.Struct(">BI")
 _TOUCH = struct.Struct(">Bff")
@@ -87,10 +89,23 @@ class Flow:
 
     def __init__(self):
         self.enabled = False
+        self.version = 0
+        self.keyframe_requested = False
         self.in_flight = 0
         self.cv = threading.Condition()
+        self.hello_seen = threading.Event()
 
-    def hello(self):
+    def has_credit(self) -> bool:
+        with self.cv:
+            return not self.enabled or self.in_flight < MAX_IN_FLIGHT
+
+    def take_credit(self) -> None:
+        with self.cv:
+            self.in_flight += 1
+
+    def hello(self, version: int = 1):
+        self.version = version
+        self.hello_seen.set()
         with self.cv:
             self.enabled = True
             self.in_flight = 0
@@ -117,8 +132,9 @@ def reader(sock: socket.socket, injector: MouseInjector | None, flow: Flow,
             if kind == MSG_ACK:
                 flow.ack()
             elif kind == MSG_HELLO:
-                flow.hello()
-                print("  iPad app supports low-latency mode (acks on).")
+                flow.hello(payload[0] if payload else 1)
+            elif kind == MSG_KEYFRAME:
+                flow.keyframe_requested = True
             elif kind == MSG_TOUCH and length == _TOUCH.size and injector:
                 injector.handle(*_TOUCH.unpack(payload))
     except (ConnectionError, OSError):
@@ -291,8 +307,9 @@ def encode(frame: np.ndarray, quality: int, half: bool) -> bytes:
 
 
 # ---------------------------------------------------------------- capture + send
-def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half: bool,
-           touch: bool, force_mss: bool) -> None:
+def stream(sock: socket.socket, monitor_index: int, fps: int | None, quality: int, half: bool,
+           touch: bool, force_mss: bool, codec: str = "auto", bitrate: int = 20_000_000,
+           encoder: str | None = None) -> None:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
@@ -301,14 +318,30 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
     with _MSS() as sct:
         mon = dict(sct.monitors[monitor_index])
     cap = make_capture(mon, force_mss)
-    print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
-          f"{' at half size' if half else ''}, up to {fps} fps, JPEG q{quality}, "
-          f"capture {cap.name}, encoder {'libjpeg-turbo' if simplejpeg else 'Pillow'}. Ctrl+C to stop.")
 
     stop = threading.Event()
     flow = Flow()
     threading.Thread(target=reader, args=(sock, MouseInjector(mon) if touch else None, flow, stop),
                      daemon=True).start()
+    flow.hello_seen.wait(1.5)  # the app says hello right after connecting; old apps never do
+
+    if codec != "jpeg" and flow.version >= 2:
+        try:
+            w, h = (mon["width"] + 1) // 2 if half else mon["width"], \
+                   (mon["height"] + 1) // 2 if half else mon["height"]
+            import h264
+            enc = h264.H264Encoder(w, h, fps or 60, bitrate, encoder)
+        except Exception as e:  # noqa: BLE001
+            print(f"H.264 unavailable ({e}); using JPEG.")
+        else:
+            return stream_h264(sock, cap, mon, enc, fps or 60, half, flow, stop, monitor_index, bitrate)
+    elif codec == "h264":
+        print("This iPad app version can't decode H.264 yet; using JPEG. Update the iPad app.")
+    fps = fps or 30
+    print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
+          f"{' at half size' if half else ''}, up to {fps} fps, JPEG q{quality}, "
+          f"capture {cap.name}, encoder {'libjpeg-turbo' if simplejpeg else 'Pillow'}"
+          f"{', low-latency acks on' if flow.enabled else ''}. Ctrl+C to stop.")
 
     # Sender thread: always sends the newest encoded frame, never queues stale ones.
     slot: list[bytes | None] = [None]
@@ -383,14 +416,75 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
         time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
 
 
+def stream_h264(sock, cap, mon, enc, fps, half, flow, stop, monitor_index, bitrate) -> None:
+    print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
+          f"{' at half size' if half else ''}, up to {fps} fps, H.264 {bitrate / 1e6:.0f} Mbit/s "
+          f"via {enc.name} (input {enc.in_fmt}), capture {cap.name}. Ctrl+C to stop.")
+    masks = make_cursor_masks(mon["height"])
+    interval = 1.0 / fps
+    last_pos = None
+    pending = force_key = True
+    cap_ms = enc_ms = 0.0
+    encoded = grabs = nbytes = 0
+    t_report = time.monotonic()
+    while not stop.is_set():
+        t0 = time.perf_counter()
+        frame, changed = cap.grab()
+        grabs += 1
+        pos = cursor_pos()
+        if pos is not None and not (0 <= pos[0] - mon["left"] < mon["width"]
+                                    and 0 <= pos[1] - mon["top"] < mon["height"]):
+            pos = None
+        t1 = time.perf_counter()
+        cap_ms += (t1 - t0) * 1000
+        if changed or pos != last_pos:
+            pending, last_pos = True, pos
+        if flow.keyframe_requested:
+            flow.keyframe_requested = False
+            pending = force_key = True
+        # H.264 frames depend on each other, so never drop one after encoding it:
+        # instead, skip encoding while the iPad still has frames to show.
+        if frame is not None and pending and flow.has_credit():
+            f = frame
+            if pos is not None:
+                f = frame.copy()
+                draw_cursor(f, mon, pos, masks)
+            if half:
+                f = f[::2, ::2]
+            data = enc.encode(f, keyframe=force_key)
+            enc_ms += (time.perf_counter() - t1) * 1000
+            pending = force_key = False
+            encoded += 1
+            if data:
+                flow.take_credit()
+                sock.sendall(_HDR.pack(MSG_H264, len(data)) + data)
+                nbytes += len(data)
+        now = time.monotonic()
+        if now - t_report >= 5:
+            dt = now - t_report
+            n = max(encoded, 1)
+            print(f"  {encoded / dt:5.1f} fps sent | capture {cap_ms / max(grabs, 1):5.1f} ms"
+                  f" | encode {enc_ms / n:5.1f} ms | {nbytes / n / 1024:6.0f} KB/frame"
+                  f" | {nbytes * 8 / dt / 1e6:5.1f} Mbit/s")
+            cap_ms = enc_ms = 0.0
+            encoded = grabs = nbytes = 0
+            t_report = now
+        time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true", help="list monitors and iPads, then exit")
     ap.add_argument("--monitor", type=int, default=2, help="monitor number from --list (default 2)")
-    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--fps", type=int, default=None, help="frame cap (default 60 for H.264, 30 for JPEG)")
     ap.add_argument("--quality", type=int, default=70, help="JPEG quality 1-95")
     ap.add_argument("--half", action="store_true", help="send at half resolution (4x less data)")
     ap.add_argument("--gdi", action="store_true", help="force the slower GDI capture")
+    ap.add_argument("--codec", choices=["auto", "h264", "jpeg"], default="auto",
+                    help="auto = H.264 if the iPad app supports it, else JPEG")
+    ap.add_argument("--bitrate", type=float, default=20, help="H.264 bitrate in Mbit/s (default 20)")
+    ap.add_argument("--encoder", choices=["h264_amf", "h264_nvenc", "h264_qsv", "libx264"],
+                    help="force one H.264 encoder (default: first that works, AMD first)")
     ap.add_argument("--wifi", metavar="IP", help="connect over the network instead of USB")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--no-touch", action="store_true", help="ignore touches from the iPad")
@@ -416,7 +510,8 @@ def main() -> None:
             else:
                 sock = usbmux.connect(args.port)
             print("Connected to iPad.")
-            stream(sock, args.monitor, args.fps, args.quality, args.half, not args.no_touch, args.gdi)
+            stream(sock, args.monitor, args.fps, args.quality, args.half, not args.no_touch, args.gdi,
+                   args.codec, int(args.bitrate * 1e6), args.encoder)
         except KeyboardInterrupt:
             return
         except (OSError, usbmux.UsbmuxError) as e:

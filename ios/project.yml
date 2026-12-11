@@ -20,6 +20,6 @@ targets:
         INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Receives your PC's screen over the cable or Wi-Fi."
         INFOPLIST_KEY_CFBundleDisplayName: "iPad Monitor"
-        MARKETING_VERSION: "0.2"
+        MARKETING_VERSION: "0.3"
         CURRENT_PROJECT_VERSION: "1"
         SWIFT_VERSION: "5.9"

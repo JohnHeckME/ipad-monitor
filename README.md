@@ -36,7 +36,7 @@ Apple only lets you install your own app if it's signed. Pick one:
 ### 3. Run it
 1. Open **iPad Monitor** on the iPad. It says "Waiting for PC".
 2. On the PC: `python pc/sender.py --monitor 1` (mirror) or `--monitor 2` (the virtual display, once installed).
-3. Tuning: `--quality 60` or `--half` if it stutters. Every 5 s the sender prints fps and how many ms capture, encode and send take.
+3. Tuning: `--fps 60` (default for H.264), `--bitrate 20` (Mbit/s), `--encoder h264_amf|h264_nvenc|h264_qsv|libx264`, `--codec jpeg` to force the old mode, `--half` if it stutters. Every 5 s the sender prints fps and how many ms capture, encode and send take.
 4. `--wifi <iPad IP>` connects over the network instead, handy for testing.
 
 ## Phased plan
@@ -45,7 +45,7 @@ Apple only lets you install your own app if it's signed. Pick one:
 |---|---|---|
 | 1 | Mirror a PC screen to the iPad over USB, JPEG frames, tap-to-click | Built here, PC side tested against a simulated iPad |
 | 2 | Real second monitor: install Virtual Display Driver, set it to 2360×1640 to match the iPad 10th gen | Needs your OK to install a driver |
-| 3 | Smoother video: switch JPEG to H.264/HEVC (Windows Media Foundation or NVENC encoder, VideoToolbox decoder on iPad), send only on change | Planned |
+| 3 | Smoother video: H.264 at up to 60 fps, hardware encoder on the PC (AMD AMF, NVIDIA NVENC, Intel QSV, x264 fallback), hardware decode on the iPad. JPEG stays as fallback for older app versions | Done (v0.3) |
 | 4 | Polish: tray app / `.exe` with PyInstaller, Apple Pencil pressure, scrolling and right-click gestures, auto-start | Planned |
 
 ## Limits to expect
