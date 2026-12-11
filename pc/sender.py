@@ -10,6 +10,8 @@ Wire format, both directions:  1 byte type | 4 bytes big-endian length | payload
     iPad -> PC   type 2  touch: 1 byte phase (0 down, 1 move, 2 up), then two
                           big-endian float32 x, y in 0..1 of the screen. Injected as
                           Windows touch input (swipe scrolls), or as mouse with --input mouse
+    iPad -> PC   type 7  Apple Pencil: phase, x, y, then float32 pressure 0..1 and
+                          tilt x, y in degrees. Injected as a Windows pen
     iPad -> PC   type 3  ack: done with one frame (empty payload)
     iPad -> PC   type 4  hello: app supports acks (1 byte version)
 """
@@ -43,9 +45,11 @@ MSG_ACK = 3     # iPad -> PC: finished with one frame
 MSG_HELLO = 4   # iPad -> PC: app supports acks (payload: version; 2+ = H.264 too)
 MSG_H264 = 5    # PC -> iPad: one H.264 access unit, Annex B
 MSG_KEYFRAME = 6  # iPad -> PC: decoder lost sync, please send a keyframe
+MSG_PEN = 7     # iPad -> PC: Apple Pencil with pressure and tilt
 MAX_IN_FLIGHT = 2  # frames sent but not yet shown; bounds latency to ~2 frames
 _HDR = struct.Struct(">BI")
 _TOUCH = struct.Struct(">Bff")
+_PEN = struct.Struct(">Bfffff")
 
 
 # ---------------------------------------------------------------- input (touch -> mouse)
@@ -70,6 +74,9 @@ class MouseInjector:
             self.u32.mouse_event(0x0002, 0, 0, 0, 0)  # LEFTDOWN
         elif phase == 2:
             self.u32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
+
+    def handle_pen(self, phase: int, x: float, y: float, *_pen) -> None:
+        self.handle(phase, x, y)
 
     def close(self) -> None:
         pass
@@ -158,6 +165,8 @@ def reader(sock: socket.socket, injector, flow: Flow,
                 flow.keyframe_requested = True
             elif kind == MSG_TOUCH and length == _TOUCH.size and injector:
                 injector.handle(*_TOUCH.unpack(payload))
+            elif kind == MSG_PEN and length == _PEN.size and injector:
+                injector.handle_pen(*_PEN.unpack(payload))
     except (ConnectionError, OSError):
         pass
     if injector:

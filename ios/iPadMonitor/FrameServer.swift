@@ -17,6 +17,7 @@ final class FrameServer: ObservableObject {
     static let msgHello: UInt8 = 4     // payload = protocol version; 2 means "I can decode H.264"
     static let msgH264: UInt8 = 5
     static let msgKeyframe: UInt8 = 6  // "decoder lost sync, send a keyframe"
+    static let msgPen: UInt8 = 7       // Apple Pencil: phase, x, y, pressure 0...1, tiltX, tiltY (degrees)
     static let protocolVersion: UInt8 = 2
 
     enum Mode { case waiting, jpeg, h264 }
@@ -124,12 +125,15 @@ final class FrameServer: ObservableObject {
 
     private func sendAck() { send(Self.msgAck) }
 
-    /// Send a touch back to the PC. x, y are 0...1 of the streamed screen.
-    func sendTouch(phase: UInt8, x: Float, y: Float) {
+    /// Send a touch back to the PC. The point is 0...1 of the streamed screen.
+    /// Pencil touches carry pressure and tilt and go as msgPen; fingers go as msgTouch.
+    func sendTouch(phase: UInt8, point: CGPoint, pen: PenSample?) {
+        var values = [Float(point.x), Float(point.y)]
+        if let pen { values += [pen.pressure, pen.tiltX, pen.tiltY] }
         queue.async {
             var p = Data([phase])
-            for v in [x, y] { withUnsafeBytes(of: v.bitPattern.bigEndian) { p.append(contentsOf: $0) } }
-            self.send(Self.msgTouch, p)
+            for v in values { withUnsafeBytes(of: v.bitPattern.bigEndian) { p.append(contentsOf: $0) } }
+            self.send(pen == nil ? Self.msgTouch : Self.msgPen, p)
         }
     }
 
