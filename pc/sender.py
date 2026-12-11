@@ -23,7 +23,7 @@ import time
 import mss
 
 _MSS = getattr(mss, "MSS", None) or mss.mss  # mss 10.2 renamed mss.mss to mss.MSS
-from PIL import Image
+from PIL import Image, ImageDraw
 
 import usbmux
 
@@ -80,6 +80,34 @@ def reader(sock: socket.socket, injector: MouseInjector, stop: threading.Event) 
     stop.set()
 
 
+# ---------------------------------------------------------------- mouse pointer overlay
+# Screen capture APIs leave the pointer out, so we draw one ourselves.
+_ARROW = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
+
+
+def cursor_pos() -> tuple[int, int] | None:
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import ctypes.wintypes
+    pt = ctypes.wintypes.POINT()
+    if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        return None
+    return pt.x, pt.y
+
+
+def draw_cursor(img: Image.Image, mon: dict, pos: tuple[int, int] | None) -> None:
+    if pos is None:
+        return
+    x, y = pos[0] - mon["left"], pos[1] - mon["top"]
+    if not (0 <= x < mon["width"] and 0 <= y < mon["height"]):
+        return
+    k = max(1.0, mon["height"] / 1080) * 1.4  # scale arrow with screen size
+    pts = [(x + px * k, y + py * k) for px, py in _ARROW]
+    d = ImageDraw.Draw(img)
+    d.polygon(pts, fill="white", outline="black", width=max(1, int(k)))
+
+
 # ---------------------------------------------------------------- capture + send
 def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, scale: float,
            touch: bool) -> None:
@@ -98,15 +126,18 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, scal
 
         interval = 1.0 / fps
         last_raw = None
+        last_pos = None
         sent = 0
         t_report = time.monotonic()
         while not stop.is_set():
             t0 = time.monotonic()
             shot = sct.grab(mon)
             raw = shot.bgra
-            if raw != last_raw:  # skip identical frames: idle desktop costs ~nothing
-                last_raw = raw
-                img = Image.frombuffer("RGB", shot.size, raw, "raw", "BGRX", 0, 1)
+            pos = cursor_pos()
+            if raw != last_raw or pos != last_pos:  # skip identical frames when idle
+                last_raw, last_pos = raw, pos
+                img = Image.frombuffer("RGB", shot.size, raw, "raw", "BGRX", 0, 1).copy()
+                draw_cursor(img, mon, pos)
                 if scale != 1.0:
                     img = img.resize((int(img.width * scale), int(img.height * scale)),
                                      Image.BILINEAR)
