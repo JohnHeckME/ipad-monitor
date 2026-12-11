@@ -21,6 +21,8 @@ import threading
 import time
 
 import mss
+
+_MSS = getattr(mss, "MSS", None) or mss.mss  # mss 10.2 renamed mss.mss to mss.MSS
 from PIL import Image
 
 import usbmux
@@ -85,7 +87,7 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, scal
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     except OSError:
         pass  # unix-socket usbmux (macOS/Linux) has no Nagle to turn off
-    with mss.mss() as sct:
+    with _MSS() as sct:
         mon = sct.monitors[monitor_index]
         print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']} "
               f"at up to {fps} fps, JPEG quality {quality}. Ctrl+C to stop.")
@@ -133,7 +135,7 @@ def main() -> None:
     args = ap.parse_args()
 
     if args.list:
-        with mss.mss() as sct:
+        with _MSS() as sct:
             for i, m in enumerate(sct.monitors):
                 label = "all screens combined" if i == 0 else ""
                 print(f"monitor {i}: {m['width']}x{m['height']} at ({m['left']},{m['top']}) {label}")
