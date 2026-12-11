@@ -38,6 +38,7 @@ try:
 except ImportError:  # pragma: no cover
     simplejpeg = None
 
+import cursor as cursor_mod
 import usbmux
 
 PORT = 5050
@@ -197,15 +198,13 @@ def reader(sock: socket.socket, injector, flow: Flow,
 _ARROW = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
 
 
-def cursor_pos() -> tuple[int, int] | None:
-    if sys.platform != "win32":
-        return None
-    import ctypes
-    import ctypes.wintypes
-    pt = ctypes.wintypes.POINT()
-    if not ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
-        return None
-    return pt.x, pt.y
+def cursor_pos():
+    """(x, y, cursor handle) of the visible pointer, or None when Windows hides it.
+    Including the handle means a shape change (arrow -> I-beam) also sends a new frame."""
+    return cursor_mod.cursor_state()
+
+
+_overlay = cursor_mod.CursorOverlay()
 
 
 def make_cursor_masks(screen_h: int) -> tuple[np.ndarray, np.ndarray]:
@@ -238,6 +237,30 @@ def draw_cursor(frame: np.ndarray, mon: dict, pos: tuple[int, int] | None,
     region = frame[y:y + h, x:x + w, :3]
     region[outline[:h, :w]] = 0
     region[fill[:h, :w]] = 255
+
+
+def draw_cursor_saving(frame: np.ndarray, mon: dict, pos, masks):
+    """Draw the pointer in place and return what it covered, so the caller can put the
+    pixels back afterwards instead of copying the whole 15 MB frame every time."""
+    if pos is None:
+        return None
+    saved = _overlay.draw(frame, mon, pos)   # the real Windows cursor, any shape
+    if saved is not False:
+        return saved
+    x, y = pos[0] - mon["left"], pos[1] - mon["top"]   # unknown shape: plain arrow
+    H, W = frame.shape[:2]
+    if not (0 <= x < W and 0 <= y < H):
+        return None
+    h, w = min(masks[1].shape[0], H - y), min(masks[1].shape[1], W - x)
+    saved = (y, x, frame[y:y + h, x:x + w].copy())
+    draw_cursor(frame, mon, pos, masks)
+    return saved
+
+
+def restore_patch(frame: np.ndarray, saved) -> None:
+    if saved is not None:
+        y, x, patch = saved
+        frame[y:y + patch.shape[0], x:x + patch.shape[1]] = patch
 
 
 # ---------------------------------------------------------------- screen capture
@@ -463,7 +486,7 @@ def _stream_with(cap, sock, mon, monitor_index, fps, quality, half, input_mode,
             last_pos = pos
             if pos is not None:
                 frame = frame.copy()  # don't draw into the capture's cached frame
-                draw_cursor(frame, mon, pos, masks)
+                draw_cursor_saving(frame, mon, pos, masks)
             data = encode(frame, quality, half)
             enc_ms += (time.perf_counter() - t1) * 1000
             encoded += 1
@@ -489,59 +512,90 @@ def _stream_with(cap, sock, mon, monitor_index, fps, quality, half, input_mode,
 
 
 def stream_h264(sock, cap, mon, enc, fps, half, flow, stop, monitor_index, bitrate) -> None:
+    """Two threads, so capturing the next frame overlaps with encoding this one:
+    capture (~6-9 ms) + encode (~11 ms) in series capped out around 50 fps."""
     print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
           f"{' at half size' if half else ''}, up to {fps} fps, H.264 {bitrate / 1e6:.0f} Mbit/s "
-          f"via {enc.name} (input {enc.in_fmt}), capture {cap.name}. Ctrl+C to stop.")
+          f"via {enc.name} (input {enc.in_fmt}), capture {cap.name}, pipelined. Ctrl+C to stop.")
     masks = make_cursor_masks(mon["height"])
     interval = 1.0 / fps
-    last_pos = None
-    pending = force_key = True
-    cap_ms = enc_ms = 0.0
-    encoded = grabs = nbytes = 0
+    latest: list = [None]          # newest (frame, pointer) waiting to be encoded
+    have_frame = threading.Condition()
+    st = {"cap_ms": 0.0, "grabs": 0, "enc_ms": 0.0, "encoded": 0, "bytes": 0, "skipped": 0}
+
+    def capture_loop() -> None:
+        last_pos = None
+        next_t = time.perf_counter()
+        try:
+            while not stop.is_set():
+                t0 = time.perf_counter()
+                frame, changed = cap.grab()
+                pos = cursor_pos()
+                if pos is not None and not (0 <= pos[0] - mon["left"] < mon["width"]
+                                            and 0 <= pos[1] - mon["top"] < mon["height"]):
+                    pos = None
+                st["cap_ms"] += (time.perf_counter() - t0) * 1000
+                st["grabs"] += 1
+                if frame is not None and (changed or pos != last_pos):
+                    last_pos = pos
+                    with have_frame:
+                        if latest[0] is not None:
+                            st["skipped"] += 1  # encoder busy: newer frame replaces it
+                        latest[0] = (frame, pos)
+                        have_frame.notify()
+                # Fixed-rate pacing (not "sleep the remainder"), so jitter doesn't add up.
+                next_t += interval
+                delay = next_t - time.perf_counter()
+                if delay > 0:
+                    time.sleep(delay)
+                else:
+                    next_t = time.perf_counter()
+        except Exception as e:  # noqa: BLE001
+            print(f"  capture stopped ({type(e).__name__}: {e})")
+            stop.set()
+
+    threading.Thread(target=capture_loop, daemon=True).start()
+
+    force_key = True
     t_report = time.monotonic()
     while not stop.is_set():
-        t0 = time.perf_counter()
-        frame, changed = cap.grab()
-        grabs += 1
-        pos = cursor_pos()
-        if pos is not None and not (0 <= pos[0] - mon["left"] < mon["width"]
-                                    and 0 <= pos[1] - mon["top"] < mon["height"]):
-            pos = None
-        t1 = time.perf_counter()
-        cap_ms += (t1 - t0) * 1000
-        if changed or pos != last_pos:
-            pending, last_pos = True, pos
+        with have_frame:
+            if latest[0] is None:
+                have_frame.wait(0.25)
         if flow.keyframe_requested:
             flow.keyframe_requested = False
-            pending = force_key = True
+            force_key = True
         # H.264 frames depend on each other, so never drop one after encoding it:
-        # instead, skip encoding while the iPad still has frames to show.
-        if frame is not None and pending and flow.has_credit():
-            f = frame
-            if pos is not None:
-                f = frame.copy()
-                draw_cursor(f, mon, pos, masks)
-            if half:
-                f = f[::2, ::2]
-            data = enc.encode(f, keyframe=force_key)
-            enc_ms += (time.perf_counter() - t1) * 1000
-            pending = force_key = False
-            encoded += 1
+        # wait for the iPad to have room, then encode the newest frame.
+        if latest[0] is not None and flow.has_credit():
+            with have_frame:
+                item, latest[0] = latest[0], None
+            frame, pos = item
+            t1 = time.perf_counter()
+            saved = draw_cursor_saving(frame, mon, pos, masks)
+            try:
+                data = enc.encode(frame[::2, ::2] if half else frame, keyframe=force_key)
+            finally:
+                restore_patch(frame, saved)  # the capture may hand this frame out again
+            st["enc_ms"] += (time.perf_counter() - t1) * 1000
+            st["encoded"] += 1
+            force_key = False
             if data:
                 flow.take_credit()
                 sock.sendall(_HDR.pack(MSG_H264, len(data)) + data)
-                nbytes += len(data)
+                st["bytes"] += len(data)
+        elif latest[0] is not None:
+            time.sleep(0.001)  # waiting for an ack from the iPad
         now = time.monotonic()
         if now - t_report >= 5:
             dt = now - t_report
-            n = max(encoded, 1)
-            print(f"  {encoded / dt:5.1f} fps sent | capture {cap_ms / max(grabs, 1):5.1f} ms"
-                  f" | encode {enc_ms / n:5.1f} ms | {nbytes / n / 1024:6.0f} KB/frame"
-                  f" | {nbytes * 8 / dt / 1e6:5.1f} Mbit/s")
-            cap_ms = enc_ms = 0.0
-            encoded = grabs = nbytes = 0
+            n = max(st["encoded"], 1)
+            print(f"  {st['encoded'] / dt:5.1f} fps sent | capture {st['cap_ms'] / max(st['grabs'], 1):5.1f} ms"
+                  f" | encode {st['enc_ms'] / n:5.1f} ms | {st['bytes'] / n / 1024:6.0f} KB/frame"
+                  f" | {st['bytes'] * 8 / dt / 1e6:5.1f} Mbit/s | skipped {st['skipped']}")
+            st.update(cap_ms=0.0, grabs=0, enc_ms=0.0, encoded=0, bytes=0, skipped=0)
             t_report = now
-        time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
+    stop.set()
 
 
 def main() -> None:
