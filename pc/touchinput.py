@@ -1,7 +1,8 @@
 """Windows touch injection: iPad touches become real touchscreen input on the PC.
 
 With touch input, Windows and apps treat the iPad like a touchscreen: a one-finger
-swipe scrolls web pages and lists (with momentum), a tap clicks, press-and-hold is a
+swipe scrolls web pages and lists (with momentum), two fingers pinch to zoom
+(browsers, maps, photos, PDFs), a tap clicks, press-and-hold is a
 right-click, and dragging a window's title bar moves it. Text is selected the
 touchscreen way: press-and-hold or double-tap a word, then drag the handles.
 
@@ -35,6 +36,7 @@ TOUCH_MASK_CONTACTAREA = 0x1
 TOUCH_MASK_PRESSURE = 0x4
 TOUCH_FEEDBACK_DEFAULT = 0x1
 
+MAX_CONTACTS = 5    # fingers at once (two for pinch zoom and two-finger pan)
 KEEPALIVE_S = 0.1   # Windows cancels a touch contact that stops getting updates
 STUCK_S = 15.0      # lift a contact if the iPad goes silent this long (lost "up")
 
@@ -106,7 +108,7 @@ def _initialize(u32) -> None:
         u32.InitializeTouchInjection.restype = wintypes.BOOL
         u32.InjectTouchInput.argtypes = [ctypes.c_uint32, ctypes.POINTER(POINTER_TOUCH_INFO)]
         u32.InjectTouchInput.restype = wintypes.BOOL
-        if not u32.InitializeTouchInjection(1, TOUCH_FEEDBACK_DEFAULT):
+        if not u32.InitializeTouchInjection(MAX_CONTACTS, TOUCH_FEEDBACK_DEFAULT):
             raise OSError(ctypes.get_last_error(), "InitializeTouchInjection failed")
         _initialized = True
 
@@ -177,7 +179,13 @@ class PenInjector:
 
 
 class TouchInjector:
-    """One-finger touchscreen on the streamed monitor. Same handle() API as MouseInjector."""
+    """Multi-finger touchscreen on the streamed monitor. Same handle() API as MouseInjector.
+
+    Windows wants every frame to list all fingers that are down, so each change is
+    injected together with the other fingers' current positions.
+    """
+
+    CONTACT = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
 
     def __init__(self, mon: dict):
         if sys.platform != "win32":
@@ -190,8 +198,7 @@ class TouchInjector:
             pass
         _initialize(self.u32)
         self.lock = threading.Lock()
-        self.down = False
-        self.pos = (0, 0)
+        self.contacts: dict[int, tuple[int, int]] = {}  # finger id -> pixel position
         self.last_event = 0.0
         self.closed = threading.Event()
         try:
@@ -202,36 +209,54 @@ class TouchInjector:
         self.pen_event = 0.0
         threading.Thread(target=self._keepalive, daemon=True).start()
 
-    def _inject(self, flags: int, x: int, y: int) -> bool:
-        info = POINTER_TOUCH_INFO()
-        info.pointerInfo.pointerType = PT_TOUCH
-        info.pointerInfo.pointerId = 0
-        info.pointerInfo.pointerFlags = flags
-        info.pointerInfo.ptPixelLocation = wintypes.POINT(x, y)
-        info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE
-        info.rcContact = wintypes.RECT(x - 2, y - 2, x + 2, y + 2)
-        info.pressure = 512
-        ok = bool(self.u32.InjectTouchInput(1, ctypes.byref(info)))
+    def _frame(self, changes: dict[int, tuple[int, int, int]]) -> bool:
+        """Inject one frame: `changes` maps finger id -> (flags, x, y); every other
+        finger that is down is repeated as an update at its last position."""
+        rows = dict(changes)
+        for cid, (x, y) in self.contacts.items():
+            rows.setdefault(cid, (POINTER_FLAG_UPDATE | self.CONTACT, x, y))
+        if not rows:
+            return True
+        arr = (POINTER_TOUCH_INFO * len(rows))()
+        for info, (cid, (flags, x, y)) in zip(arr, sorted(rows.items())):
+            info.pointerInfo.pointerType = PT_TOUCH
+            info.pointerInfo.pointerId = cid
+            info.pointerInfo.pointerFlags = flags
+            info.pointerInfo.ptPixelLocation = wintypes.POINT(x, y)
+            info.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE
+            info.rcContact = wintypes.RECT(x - 2, y - 2, x + 2, y + 2)
+            info.pressure = 512
+        ok = bool(self.u32.InjectTouchInput(len(rows), arr))
         if not ok:
             print(f"touch: InjectTouchInput failed (error {ctypes.get_last_error()})")
         return ok
 
     def handle(self, phase: int, x: float, y: float) -> None:
+        """Single-finger messages from older iPad apps: finger 0."""
+        self.handle_finger(0, phase, x, y)
+
+    def handle_finger(self, cid: int, phase: int, x: float, y: float) -> None:
+        if not 0 <= cid < MAX_CONTACTS:
+            return
         px, py = self._point(x, y)
         with self.lock:
             self.last_event = time.monotonic()
             if phase == 0:
-                if self.down:  # a lost "up": end the old contact first
-                    self._inject(POINTER_FLAG_UP, *self.pos)
-                self.down = self._inject(
-                    POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, px, py)
-                self.pos = (px, py)
-            elif phase == 1 and self.down:
-                self._inject(POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, px, py)
-                self.pos = (px, py)
-            elif phase == 2 and self.down:
-                self._inject(POINTER_FLAG_UP, px, py)
-                self.down = False
+                if cid in self.contacts:  # a lost "up": end the old contact first
+                    self._frame({cid: (POINTER_FLAG_UP, *self.contacts.pop(cid))})
+                if self._frame({cid: (POINTER_FLAG_DOWN | self.CONTACT, px, py)}):
+                    self.contacts[cid] = (px, py)
+            elif phase == 1 and cid in self.contacts:
+                self.contacts[cid] = (px, py)
+                self._frame({cid: (POINTER_FLAG_UPDATE | self.CONTACT, px, py)})
+            elif phase == 2 and cid in self.contacts:
+                del self.contacts[cid]
+                self._frame({cid: (POINTER_FLAG_UP, px, py)})
+
+    def _lift_all(self) -> None:
+        ups = {cid: (POINTER_FLAG_UP, x, y) for cid, (x, y) in self.contacts.items()}
+        self.contacts.clear()
+        self._frame(ups)
 
     def _point(self, x: float, y: float) -> tuple[int, int]:
         m = self.mon
@@ -241,7 +266,7 @@ class TouchInjector:
     def handle_pen(self, phase: int, x: float, y: float, pressure: float,
                    tilt_x: float, tilt_y: float) -> None:
         if self.pen is None:
-            self.handle(phase, x, y)
+            self.handle_finger(MAX_CONTACTS - 1, phase, x, y)
             return
         with self.lock:
             self.pen_event = time.monotonic()
@@ -257,21 +282,17 @@ class TouchInjector:
                         self.pen.lift()
                     else:
                         self.pen.keepalive()
-                if not self.down:
+                if not self.contacts:
                     continue
                 if time.monotonic() - self.last_event > STUCK_S:
-                    self._inject(POINTER_FLAG_UP, *self.pos)
-                    self.down = False
+                    self._lift_all()
                 else:
-                    self._inject(POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-                                 *self.pos)
+                    self._frame({})
 
     def close(self) -> None:
         """Lift any finger or pen still down (e.g. the cable was pulled mid-swipe)."""
         with self.lock:
             if self.pen:
                 self.pen.lift()
-            if self.down:
-                self._inject(POINTER_FLAG_UP, *self.pos)
-                self.down = False
+            self._lift_all()
         self.closed.set()
