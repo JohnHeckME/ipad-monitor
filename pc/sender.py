@@ -46,6 +46,8 @@ MSG_HELLO = 4   # iPad -> PC: app supports acks (payload: version; 2+ = H.264 to
 MSG_H264 = 5    # PC -> iPad: one H.264 access unit, Annex B
 MSG_KEYFRAME = 6  # iPad -> PC: decoder lost sync, please send a keyframe
 MSG_PEN = 7     # iPad -> PC: Apple Pencil with pressure and tilt
+MSG_HEARTBEAT = 8  # iPad -> PC: once a second (app protocol version 3+)
+LINK_TIMEOUT = 4.0  # seconds of silence from a v3+ app before we drop the link and reconnect
 MAX_IN_FLIGHT = 2  # frames sent but not yet shown; bounds latency to ~2 frames
 _HDR = struct.Struct(">BI")
 _TOUCH = struct.Struct(">Bff")
@@ -161,6 +163,11 @@ def reader(sock: socket.socket, injector, flow: Flow,
                 flow.ack()
             elif kind == MSG_HELLO:
                 flow.hello(payload[0] if payload else 1)
+                if flow.version >= 3:
+                    # The app now sends a heartbeat every second, so silence means the link
+                    # is dead (iPad asleep, app killed, cable pulled mid-transfer). This also
+                    # bounds how long a send can block.
+                    sock.settimeout(LINK_TIMEOUT)
             elif kind == MSG_KEYFRAME:
                 flow.keyframe_requested = True
             elif kind == MSG_TOUCH and length == _TOUCH.size and injector:
@@ -168,7 +175,7 @@ def reader(sock: socket.socket, injector, flow: Flow,
             elif kind == MSG_PEN and length == _PEN.size and injector:
                 injector.handle_pen(*_PEN.unpack(payload))
     except (ConnectionError, OSError):
-        pass
+        pass  # includes socket.timeout: no heartbeat for LINK_TIMEOUT seconds
     if injector:
         injector.close()
     stop.set()
@@ -275,6 +282,14 @@ class DxgiCapture:
                     continue
         raise RuntimeError("monitor not found among DXGI outputs")
 
+    def close(self) -> None:
+        if self.cam is not None:
+            try:
+                self.cam.release()
+            except Exception:  # noqa: BLE001
+                pass
+            self.cam = None
+
     def grab(self) -> tuple[np.ndarray | None, bool]:
         """Returns (frame, changed). frame is the latest known frame."""
         try:
@@ -305,6 +320,9 @@ class MssCapture:
         self.sct = _MSS()
         self.mon = mon
         self.last_raw = None
+
+    def close(self) -> None:
+        self.sct.close()
 
     def grab(self) -> tuple[np.ndarray | None, bool]:
         shot = self.sct.grab(self.mon)
@@ -350,6 +368,15 @@ def stream(sock: socket.socket, monitor_index: int, fps: int | None, quality: in
     with _MSS() as sct:
         mon = dict(sct.monitors[monitor_index])
     cap = make_capture(mon, force_mss)
+    try:
+        _stream_with(cap, sock, mon, monitor_index, fps, quality, half, input_mode,
+                     codec, bitrate, encoder)
+    finally:
+        cap.close()
+
+
+def _stream_with(cap, sock, mon, monitor_index, fps, quality, half, input_mode,
+                 codec, bitrate, encoder) -> None:
 
     stop = threading.Event()
     flow = Flow()
@@ -537,7 +564,11 @@ def main() -> None:
             print(f"usbmux: {e}")
         return
 
+    # Reconnect forever: cable unplugged, iPad locked or app in background, laptop asleep,
+    # Apple's USB service restarting... Print each problem once, not every retry.
+    last_msg = None
     while True:
+        sock = None
         try:
             if args.wifi:
                 sock = socket.create_connection((args.wifi, args.port), timeout=5)
@@ -545,14 +576,30 @@ def main() -> None:
             else:
                 sock = usbmux.connect(args.port)
             print("Connected to iPad.")
+            last_msg = None
             input_mode = "off" if args.no_touch else args.input
             stream(sock, args.monitor, args.fps, args.quality, args.half, input_mode, args.gdi,
                    args.codec, int(args.bitrate * 1e6), args.encoder)
+            msg = "iPad disconnected. Waiting for it to come back..."
         except KeyboardInterrupt:
             return
         except (OSError, usbmux.UsbmuxError) as e:
-            print(f"Not connected ({e}). Retrying in 2 s...")
-            time.sleep(2)
+            msg = f"Waiting for iPad ({e})"
+        except Exception as e:  # noqa: BLE001  never let one bad moment end the program
+            msg = f"Stream error ({type(e).__name__}: {e}). Restarting..."
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        if msg != last_msg:
+            print(msg)
+            last_msg = msg
+        try:
+            time.sleep(1)
+        except KeyboardInterrupt:
+            return
 
 
 if __name__ == "__main__":
