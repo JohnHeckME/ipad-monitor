@@ -34,7 +34,8 @@ struct ScreenView: View {
 /// `pen` carries pressure (0...1) and tilt in degrees (Windows convention: +x tilts the
 /// top of the pen right, +y tilts it toward the user).
 struct PenSample { var pressure: Float; var tiltX: Float; var tiltY: Float }
-typealias TouchHandler = (_ phase: UInt8, _ point: CGPoint, _ pen: PenSample?) -> Void
+/// `finger` is 0...4 for fingers (several at once, for pinch zoom) and nil for the Pencil.
+typealias TouchHandler = (_ finger: UInt8?, _ phase: UInt8, _ point: CGPoint, _ pen: PenSample?) -> Void
 
 /// Maps touches to 0...1 coordinates of content shown aspect-fit in `bounds`.
 protocol AspectFitTouchSource: UIView {
@@ -43,45 +44,52 @@ protocol AspectFitTouchSource: UIView {
     var tracker: TouchTracker { get }
 }
 
-/// Follows one finger and one Pencil at a time, so a resting palm or a second finger
-/// can't hijack a stroke. Fingers go to the PC as touch, the Pencil as a pen.
+/// Follows up to five fingers and one Pencil. Fingers go to the PC as multi-touch
+/// (so two fingers pinch to zoom), the Pencil as a pen.
 final class TouchTracker {
-    private var finger: UITouch?
+    static let maxFingers = 5
+    private var fingers: [UITouch: UInt8] = [:]
     private var pencil: UITouch?
+
+    private func isTracked(_ t: UITouch) -> Bool { t === pencil || fingers[t] != nil }
+    private func freeFingerID() -> UInt8? {
+        let used = Set(fingers.values)
+        return (0..<UInt8(Self.maxFingers)).first { !used.contains($0) }
+    }
 
     func began(_ touches: Set<UITouch>, in v: AspectFitTouchSource) {
         for t in touches {
             if t.type == .pencil {
                 guard pencil == nil, let p = normalized(t, in: v, clamp: false) else { continue }
                 pencil = t
-                v.onTouch?(0, p, pen(t, in: v))
+                v.onTouch?(nil, 0, p, pen(t, in: v))
             } else {
-                guard finger == nil, let p = normalized(t, in: v, clamp: false) else { continue }
-                finger = t
-                v.onTouch?(0, p, nil)
+                guard let id = freeFingerID(), let p = normalized(t, in: v, clamp: false) else { continue }
+                fingers[t] = id
+                v.onTouch?(id, 0, p, nil)
             }
         }
     }
 
     func moved(_ touches: Set<UITouch>, with event: UIEvent?, in v: AspectFitTouchSource) {
-        for t in touches where t === finger || t === pencil {
+        for t in touches where isTracked(t) {
             // Coalesced touches: the Pencil reports up to 240 Hz, the screen only 60/120.
             // Sending every sample gives smooth curves instead of polygons.
             let samples = event?.coalescedTouches(for: t) ?? [t]
             for s in samples.isEmpty ? [t] : samples {
                 guard let p = normalized(s, in: v, clamp: true) else { continue }
-                v.onTouch?(1, p, t === pencil ? pen(s, in: v) : nil)
+                v.onTouch?(fingers[t], 1, p, t === pencil ? pen(s, in: v) : nil)
             }
         }
     }
 
     func ended(_ touches: Set<UITouch>, in v: AspectFitTouchSource) {
-        for t in touches where t === finger || t === pencil {
+        for t in touches where isTracked(t) {
             let isPencil = t === pencil
             if let p = normalized(t, in: v, clamp: true) {
-                v.onTouch?(2, p, isPencil ? PenSample(pressure: 0, tiltX: 0, tiltY: 0) : nil)
+                v.onTouch?(fingers[t], 2, p, isPencil ? PenSample(pressure: 0, tiltX: 0, tiltY: 0) : nil)
             }
-            if isPencil { pencil = nil } else { finger = nil }
+            if isPencil { pencil = nil } else { fingers[t] = nil }
         }
     }
 
@@ -129,7 +137,9 @@ struct VideoView: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoLayerView {
         let v = VideoLayerView(videoLayer: server.videoLayer)
         lowPriorityLayout(v)
-        v.onTouch = { [weak server] phase, p, pen in server?.sendTouch(phase: phase, point: p, pen: pen) }
+        v.onTouch = { [weak server] finger, phase, p, pen in
+            server?.sendTouch(finger: finger, phase: phase, point: p, pen: pen)
+        }
         return v
     }
 
@@ -184,7 +194,9 @@ struct FrameView: UIViewRepresentable {
         v.backgroundColor = .black
         v.isUserInteractionEnabled = true
         v.isMultipleTouchEnabled = true
-        v.onTouch = { [weak server] phase, p, pen in server?.sendTouch(phase: phase, point: p, pen: pen) }
+        v.onTouch = { [weak server] finger, phase, p, pen in
+            server?.sendTouch(finger: finger, phase: phase, point: p, pen: pen)
+        }
         return v
     }
 
