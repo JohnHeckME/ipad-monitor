@@ -30,27 +30,87 @@ struct ScreenView: View {
 
 // MARK: - Touch handling shared by both views
 
+/// A touch for the PC. x, y are 0...1 of the streamed screen. For the Apple Pencil,
+/// `pen` carries pressure (0...1) and tilt in degrees (Windows convention: +x tilts the
+/// top of the pen right, +y tilts it toward the user).
+struct PenSample { var pressure: Float; var tiltX: Float; var tiltY: Float }
+typealias TouchHandler = (_ phase: UInt8, _ point: CGPoint, _ pen: PenSample?) -> Void
+
 /// Maps touches to 0...1 coordinates of content shown aspect-fit in `bounds`.
 protocol AspectFitTouchSource: UIView {
     var contentPixelSize: CGSize { get }
-    var onTouch: ((UInt8, CGPoint) -> Void)? { get }
+    var onTouch: TouchHandler? { get }
+    var tracker: TouchTracker { get }
 }
 
-extension AspectFitTouchSource {
-    func normalized(_ t: UITouch) -> CGPoint? {
-        let size = contentPixelSize
+/// Follows one finger and one Pencil at a time, so a resting palm or a second finger
+/// can't hijack a stroke. Fingers go to the PC as touch, the Pencil as a pen.
+final class TouchTracker {
+    private var finger: UITouch?
+    private var pencil: UITouch?
+
+    func began(_ touches: Set<UITouch>, in v: AspectFitTouchSource) {
+        for t in touches {
+            if t.type == .pencil {
+                guard pencil == nil, let p = normalized(t, in: v, clamp: false) else { continue }
+                pencil = t
+                v.onTouch?(0, p, pen(t, in: v))
+            } else {
+                guard finger == nil, let p = normalized(t, in: v, clamp: false) else { continue }
+                finger = t
+                v.onTouch?(0, p, nil)
+            }
+        }
+    }
+
+    func moved(_ touches: Set<UITouch>, with event: UIEvent?, in v: AspectFitTouchSource) {
+        for t in touches where t === finger || t === pencil {
+            // Coalesced touches: the Pencil reports up to 240 Hz, the screen only 60/120.
+            // Sending every sample gives smooth curves instead of polygons.
+            let samples = event?.coalescedTouches(for: t) ?? [t]
+            for s in samples.isEmpty ? [t] : samples {
+                guard let p = normalized(s, in: v, clamp: true) else { continue }
+                v.onTouch?(1, p, t === pencil ? pen(s, in: v) : nil)
+            }
+        }
+    }
+
+    func ended(_ touches: Set<UITouch>, in v: AspectFitTouchSource) {
+        for t in touches where t === finger || t === pencil {
+            let isPencil = t === pencil
+            if let p = normalized(t, in: v, clamp: true) {
+                v.onTouch?(2, p, isPencil ? PenSample(pressure: 0, tiltX: 0, tiltY: 0) : nil)
+            }
+            if isPencil { pencil = nil } else { finger = nil }
+        }
+    }
+
+    private func normalized(_ t: UITouch, in v: AspectFitTouchSource, clamp: Bool) -> CGPoint? {
+        let size = v.contentPixelSize
         guard size.width > 0, size.height > 0 else { return nil }
-        let scale = min(bounds.width / size.width, bounds.height / size.height)
+        let b = v.bounds
+        let scale = min(b.width / size.width, b.height / size.height)
         let w = size.width * scale, h = size.height * scale
-        let ox = (bounds.width - w) / 2, oy = (bounds.height - h) / 2
-        let p = t.location(in: self)
-        let x = (p.x - ox) / w, y = (p.y - oy) / h
-        guard (0...1).contains(x), (0...1).contains(y) else { return nil }
+        let ox = (b.width - w) / 2, oy = (b.height - h) / 2
+        let p = t.preciseLocation(in: v)
+        var x = (p.x - ox) / w, y = (p.y - oy) / h
+        if clamp {
+            x = min(max(x, 0), 1); y = min(max(y, 0), 1)
+        } else if !(0...1).contains(x) || !(0...1).contains(y) {
+            return nil
+        }
         return CGPoint(x: x, y: y)
     }
 
-    func emit(_ phase: UInt8, _ touches: Set<UITouch>) {
-        if let t = touches.first, let p = normalized(t) { onTouch?(phase, p) }
+    private func pen(_ t: UITouch, in v: UIView) -> PenSample {
+        let maxForce = t.maximumPossibleForce > 0 ? t.maximumPossibleForce : 1
+        let pressure = Float(min(max(t.force / maxForce, 0), 1))
+        // altitude: 90° = upright, 0° = flat. Azimuth: direction the pen points, in view space.
+        let tilt = min(Double.pi / 2 - Double(t.altitudeAngle), 1.4)   // cap near-flat at ~80°
+        let az = Double(t.azimuthAngle(in: v))
+        let tx = atan(tan(tilt) * cos(az)) * 180 / .pi
+        let ty = atan(tan(tilt) * sin(az)) * 180 / .pi
+        return PenSample(pressure: pressure, tiltX: Float(tx), tiltY: Float(ty))
     }
 }
 
@@ -69,7 +129,7 @@ struct VideoView: UIViewRepresentable {
     func makeUIView(context: Context) -> VideoLayerView {
         let v = VideoLayerView(videoLayer: server.videoLayer)
         lowPriorityLayout(v)
-        v.onTouch = { [weak server] phase, p in server?.sendTouch(phase: phase, x: Float(p.x), y: Float(p.y)) }
+        v.onTouch = { [weak server] phase, p, pen in server?.sendTouch(phase: phase, point: p, pen: pen) }
         return v
     }
 
@@ -77,7 +137,8 @@ struct VideoView: UIViewRepresentable {
 }
 
 final class VideoLayerView: UIView, AspectFitTouchSource {
-    var onTouch: ((UInt8, CGPoint) -> Void)?
+    var onTouch: TouchHandler?
+    let tracker = TouchTracker()
     var contentPixelSize: CGSize = .zero
     private let videoLayer: AVSampleBufferDisplayLayer
 
@@ -85,7 +146,7 @@ final class VideoLayerView: UIView, AspectFitTouchSource {
         self.videoLayer = videoLayer
         super.init(frame: .zero)
         backgroundColor = .black
-        isMultipleTouchEnabled = false
+        isMultipleTouchEnabled = true
         videoLayer.removeFromSuperlayer()
         layer.addSublayer(videoLayer)
     }
@@ -104,10 +165,10 @@ final class VideoLayerView: UIView, AspectFitTouchSource {
         CATransaction.commit()
     }
 
-    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { emit(0, t) }
-    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { emit(1, t) }
-    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { emit(2, t) }
-    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { emit(2, t) }
+    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { tracker.began(t, in: self) }
+    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { tracker.moved(t, with: e, in: self) }
+    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { tracker.ended(t, in: self) }
+    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { tracker.ended(t, in: self) }
 }
 
 // MARK: - JPEG fallback
@@ -122,7 +183,8 @@ struct FrameView: UIViewRepresentable {
         v.contentMode = .scaleAspectFit
         v.backgroundColor = .black
         v.isUserInteractionEnabled = true
-        v.onTouch = { [weak server] phase, p in server?.sendTouch(phase: phase, x: Float(p.x), y: Float(p.y)) }
+        v.isMultipleTouchEnabled = true
+        v.onTouch = { [weak server] phase, p, pen in server?.sendTouch(phase: phase, point: p, pen: pen) }
         return v
     }
 
@@ -130,7 +192,8 @@ struct FrameView: UIViewRepresentable {
 }
 
 final class TouchImageView: UIImageView, AspectFitTouchSource {
-    var onTouch: ((UInt8, CGPoint) -> Void)?
+    var onTouch: TouchHandler?
+    let tracker = TouchTracker()
     var contentPixelSize: CGSize { image?.size ?? .zero }
 
     // Without this, SwiftUI sizes the view to the image's pixel size (2360x1640 points,
@@ -139,8 +202,8 @@ final class TouchImageView: UIImageView, AspectFitTouchSource {
         CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
     }
 
-    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { emit(0, t) }
-    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { emit(1, t) }
-    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { emit(2, t) }
-    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { emit(2, t) }
+    override func touchesBegan(_ t: Set<UITouch>, with e: UIEvent?) { tracker.began(t, in: self) }
+    override func touchesMoved(_ t: Set<UITouch>, with e: UIEvent?) { tracker.moved(t, with: e, in: self) }
+    override func touchesEnded(_ t: Set<UITouch>, with e: UIEvent?) { tracker.ended(t, in: self) }
+    override func touchesCancelled(_ t: Set<UITouch>, with e: UIEvent?) { tracker.ended(t, in: self) }
 }
