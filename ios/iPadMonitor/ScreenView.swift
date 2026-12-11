@@ -9,6 +9,7 @@ struct ScreenView: View {
             Color.black
             if server.image != nil {
                 FrameView(server: server)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 VStack(spacing: 12) {
                     Image(systemName: "display.2").font(.system(size: 64))
@@ -28,6 +29,10 @@ struct FrameView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> TouchImageView {
         let v = TouchImageView()
+        v.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        v.setContentHuggingPriority(.defaultLow, for: .vertical)
+        v.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        v.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         v.contentMode = .scaleAspectFit
         v.backgroundColor = .black
         v.isUserInteractionEnabled = true
@@ -40,6 +45,12 @@ struct FrameView: UIViewRepresentable {
 
 final class TouchImageView: UIImageView {
     var onTouch: ((UInt8, CGPoint) -> Void)?
+
+    // Without this, SwiftUI sizes the view to the image's pixel size (2360x1640 points,
+    // twice the iPad's 1180x820-point screen), which shows the frame zoomed 2x and cropped.
+    override var intrinsicContentSize: CGSize {
+        CGSize(width: UIView.noIntrinsicMetric, height: UIView.noIntrinsicMetric)
+    }
 
     /// Map a touch to 0...1 coordinates of the displayed (aspect-fit) image.
     private func normalized(_ t: UITouch) -> CGPoint? {

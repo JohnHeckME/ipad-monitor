@@ -9,6 +9,8 @@ Wire format, both directions:  1 byte type | 4 bytes big-endian length | payload
     PC -> iPad   type 1  JPEG frame
     iPad -> PC   type 2  touch: 1 byte phase (0 down, 1 move, 2 up), then two
                           big-endian float32 x, y in 0..1 of the screen
+    iPad -> PC   type 3  ack: done with one frame (empty payload)
+    iPad -> PC   type 4  hello: app supports acks (1 byte version)
 """
 from __future__ import annotations
 
@@ -36,6 +38,9 @@ import usbmux
 PORT = 5050
 MSG_FRAME = 1
 MSG_TOUCH = 2
+MSG_ACK = 3     # iPad -> PC: finished with one frame
+MSG_HELLO = 4   # iPad -> PC: app supports acks
+MAX_IN_FLIGHT = 2  # frames sent but not yet shown; bounds latency to ~2 frames
 _HDR = struct.Struct(">BI")
 _TOUCH = struct.Struct(">Bff")
 
@@ -74,12 +79,47 @@ def _recv_exact(s: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def reader(sock: socket.socket, injector: MouseInjector, stop: threading.Event) -> None:
+class Flow:
+    """Credit-based flow control. Without it, frames pile up in socket and USB buffers
+    whenever the iPad is slower than the PC, and what you see lags behind (e.g. the
+    pointer taking a second to cross screens). Old app versions never say hello, so
+    flow control stays off for them."""
+
+    def __init__(self):
+        self.enabled = False
+        self.in_flight = 0
+        self.cv = threading.Condition()
+
+    def hello(self):
+        with self.cv:
+            self.enabled = True
+            self.in_flight = 0
+            self.cv.notify_all()
+
+    def ack(self):
+        with self.cv:
+            self.in_flight = max(0, self.in_flight - 1)
+            self.cv.notify_all()
+
+    def wait_for_credit(self, stop: threading.Event):
+        with self.cv:
+            while self.enabled and self.in_flight >= MAX_IN_FLIGHT and not stop.is_set():
+                self.cv.wait(0.5)
+            self.in_flight += 1
+
+
+def reader(sock: socket.socket, injector: MouseInjector | None, flow: Flow,
+           stop: threading.Event) -> None:
     try:
         while not stop.is_set():
             kind, length = _HDR.unpack(_recv_exact(sock, _HDR.size))
-            payload = _recv_exact(sock, length)
-            if kind == MSG_TOUCH and length == _TOUCH.size:
+            payload = _recv_exact(sock, length) if length else b""
+            if kind == MSG_ACK:
+                flow.ack()
+            elif kind == MSG_HELLO:
+                flow.hello()
+                print("  iPad app supports low-latency mode (acks on).")
+            elif kind == MSG_TOUCH and length == _TOUCH.size and injector:
                 injector.handle(*_TOUCH.unpack(payload))
     except (ConnectionError, OSError):
         pass
@@ -225,7 +265,7 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
            touch: bool, force_mss: bool) -> None:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1 << 20)
     except OSError:
         pass  # unix-socket usbmux (macOS/Linux)
     with _MSS() as sct:
@@ -236,8 +276,9 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
           f"capture {cap.name}, encoder {'libjpeg-turbo' if simplejpeg else 'Pillow'}. Ctrl+C to stop.")
 
     stop = threading.Event()
-    if touch:
-        threading.Thread(target=reader, args=(sock, MouseInjector(mon), stop), daemon=True).start()
+    flow = Flow()
+    threading.Thread(target=reader, args=(sock, MouseInjector(mon) if touch else None, flow, stop),
+                     daemon=True).start()
 
     # Sender thread: always sends the newest encoded frame, never queues stale ones.
     slot: list[bytes | None] = [None]
@@ -253,6 +294,10 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
                     data, slot[0] = slot[0], None
                 if data is None:
                     continue
+                flow.wait_for_credit(stop)
+                with cv:  # a newer frame may have arrived while we waited: send that one
+                    if slot[0] is not None:
+                        data, slot[0] = slot[0], None
                 t = time.perf_counter()
                 sock.sendall(_HDR.pack(MSG_FRAME, len(data)) + data)
                 stats["send_ms"] += (time.perf_counter() - t) * 1000
@@ -274,6 +319,9 @@ def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half
         t0 = time.perf_counter()
         frame, changed = cap.grab()
         pos = cursor_pos()
+        if pos is not None and not (0 <= pos[0] - mon["left"] < mon["width"]
+                                    and 0 <= pos[1] - mon["top"] < mon["height"]):
+            pos = None  # pointer is on another screen: its moves don't need a new frame
         t1 = time.perf_counter()
         cap_ms += (t1 - t0) * 1000
         if frame is not None and (changed or pos != last_pos):

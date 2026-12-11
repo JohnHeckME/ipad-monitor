@@ -7,6 +7,8 @@ import UIKit
 final class FrameServer: ObservableObject {
     static let msgFrame: UInt8 = 1
     static let msgTouch: UInt8 = 2
+    static let msgAck: UInt8 = 3     // "done with a frame": PC sends the next one (keeps latency low)
+    static let msgHello: UInt8 = 4   // tells the PC this app speaks the ack protocol
 
     @Published var image: UIImage?
     @Published var status = "Waiting for PC…"
@@ -43,7 +45,9 @@ final class FrameServer: ObservableObject {
         connection = conn
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .ready: self?.setStatus("Connected")
+            case .ready:
+                self?.setStatus("Connected")
+                conn.send(content: Data([Self.msgHello, 0, 0, 0, 1, 1]), completion: .idempotent)
             case .failed, .cancelled:
                 self?.setStatus("Waiting for PC…")
                 DispatchQueue.main.async { self?.image = nil }
@@ -75,15 +79,19 @@ final class FrameServer: ObservableObject {
 
     /// Decode off the main thread; drop frames if the decoder is still busy so latency stays low.
     private func show(_ jpeg: Data) {
-        if decoding { return }
+        if decoding { sendAck(); return }
         decoding = true
         decodeQueue.async { [weak self] in
             let img = UIImage(data: jpeg)?.preparingForDisplay()
             DispatchQueue.main.async {
                 self?.image = img
-                self?.queue.async { self?.decoding = false }
+                self?.queue.async { self?.decoding = false; self?.sendAck() }
             }
         }
+    }
+
+    private func sendAck() {
+        connection?.send(content: Data([Self.msgAck, 0, 0, 0, 0]), completion: .idempotent)
     }
 
     /// Send a touch back to the PC. x, y are 0...1 of the streamed screen.
