@@ -8,7 +8,8 @@ Usage (Windows):
 Wire format, both directions:  1 byte type | 4 bytes big-endian length | payload
     PC -> iPad   type 1  JPEG frame
     iPad -> PC   type 2  touch: 1 byte phase (0 down, 1 move, 2 up), then two
-                          big-endian float32 x, y in 0..1 of the screen
+                          big-endian float32 x, y in 0..1 of the screen. Injected as
+                          Windows touch input (swipe scrolls), or as mouse with --input mouse
     iPad -> PC   type 3  ack: done with one frame (empty payload)
     iPad -> PC   type 4  hello: app supports acks (1 byte version)
 """
@@ -70,6 +71,26 @@ class MouseInjector:
         elif phase == 2:
             self.u32.mouse_event(0x0004, 0, 0, 0, 0)  # LEFTUP
 
+    def close(self) -> None:
+        pass
+
+
+def make_injector(mon: dict, mode: str):
+    """touch (default): the iPad acts as a touchscreen, so swipes scroll.
+    mouse: the old behavior, a drag is a mouse drag. off: ignore touches."""
+    if mode == "off":
+        return None
+    if mode == "touch":
+        try:
+            from touchinput import TouchInjector
+            inj = TouchInjector(mon)
+            print("Input: touch (swipe to scroll, tap to click, hold for right-click)")
+            return inj
+        except OSError as e:
+            print(f"Touch injection unavailable ({e}); using mouse input instead.")
+    print("Input: mouse (drag = mouse drag)")
+    return MouseInjector(mon)
+
 
 def _recv_exact(s: socket.socket, n: int) -> bytes:
     buf = bytearray()
@@ -123,7 +144,7 @@ class Flow:
             self.in_flight += 1
 
 
-def reader(sock: socket.socket, injector: MouseInjector | None, flow: Flow,
+def reader(sock: socket.socket, injector, flow: Flow,
            stop: threading.Event) -> None:
     try:
         while not stop.is_set():
@@ -139,6 +160,8 @@ def reader(sock: socket.socket, injector: MouseInjector | None, flow: Flow,
                 injector.handle(*_TOUCH.unpack(payload))
     except (ConnectionError, OSError):
         pass
+    if injector:
+        injector.close()
     stop.set()
 
 
@@ -308,7 +331,7 @@ def encode(frame: np.ndarray, quality: int, half: bool) -> bytes:
 
 # ---------------------------------------------------------------- capture + send
 def stream(sock: socket.socket, monitor_index: int, fps: int | None, quality: int, half: bool,
-           touch: bool, force_mss: bool, codec: str = "auto", bitrate: int = 20_000_000,
+           input_mode: str, force_mss: bool, codec: str = "auto", bitrate: int = 20_000_000,
            encoder: str | None = None) -> None:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -321,7 +344,7 @@ def stream(sock: socket.socket, monitor_index: int, fps: int | None, quality: in
 
     stop = threading.Event()
     flow = Flow()
-    threading.Thread(target=reader, args=(sock, MouseInjector(mon) if touch else None, flow, stop),
+    threading.Thread(target=reader, args=(sock, make_injector(mon, input_mode), flow, stop),
                      daemon=True).start()
     flow.hello_seen.wait(1.5)  # the app says hello right after connecting; old apps never do
 
@@ -487,7 +510,10 @@ def main() -> None:
                     help="force one H.264 encoder (default: first that works, AMD first)")
     ap.add_argument("--wifi", metavar="IP", help="connect over the network instead of USB")
     ap.add_argument("--port", type=int, default=PORT)
-    ap.add_argument("--no-touch", action="store_true", help="ignore touches from the iPad")
+    ap.add_argument("--input", choices=["touch", "mouse", "off"], default="touch",
+                    help="touch (default): iPad acts as a touchscreen, swipes scroll; "
+                         "mouse: drags are mouse drags; off: ignore touches")
+    ap.add_argument("--no-touch", action="store_true", help="same as --input off")
     args = ap.parse_args()
 
     if args.list:
@@ -510,7 +536,8 @@ def main() -> None:
             else:
                 sock = usbmux.connect(args.port)
             print("Connected to iPad.")
-            stream(sock, args.monitor, args.fps, args.quality, args.half, not args.no_touch, args.gdi,
+            input_mode = "off" if args.no_touch else args.input
+            stream(sock, args.monitor, args.fps, args.quality, args.half, input_mode, args.gdi,
                    args.codec, int(args.bitrate * 1e6), args.encoder)
         except KeyboardInterrupt:
             return
