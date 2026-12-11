@@ -36,7 +36,7 @@ Apple only lets you install your own app if it's signed. Pick one:
 ### 3. Run it
 1. Open **iPad Monitor** on the iPad. It says "Waiting for PC".
 2. On the PC: `python pc/sender.py --monitor 1` (mirror) or `--monitor 2` (the virtual display, once installed).
-3. Tuning: `--fps 30 --quality 70 --scale 0.75`. Lower quality or scale if it stutters.
+3. Tuning: `--quality 60` or `--half` if it stutters. Every 5 s the sender prints fps and how many ms capture, encode and send take.
 4. `--wifi <iPad IP>` connects over the network instead, handy for testing.
 
 ## Phased plan
@@ -49,6 +49,6 @@ Apple only lets you install your own app if it's signed. Pick one:
 | 4 | Polish: tray app / `.exe` with PyInstaller, Apple Pencil pressure, scrolling and right-click gestures, auto-start | Planned |
 
 ## Limits to expect
-* The iPad 10th gen's USB-C port runs at USB 2 speed (480 Mbps). JPEG streaming gives roughly 20 to 30 fps at full resolution; `--scale 0.75` helps. Fine for documents and chat, not for games. Phase 3 fixes most of that.
+* The iPad 10th gen's USB-C port runs at USB 2 speed (480 Mbps). JPEG streaming gives roughly 20 to 30 fps at full resolution; `--half` helps. Fine for documents and chat, not for games. Phase 3 fixes most of that.
 * The iPad app must be open and in front. iPadOS doesn't let it run in the background.
 * Ready-made tools that already do this, if you ever just want it working: Duet Display, Splashtop Wired XDisplay, spacedesk.

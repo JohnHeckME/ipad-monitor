@@ -21,9 +21,15 @@ import threading
 import time
 
 import mss
+import numpy as np
 
 _MSS = getattr(mss, "MSS", None) or mss.mss  # mss 10.2 renamed mss.mss to mss.MSS
 from PIL import Image, ImageDraw
+
+try:
+    import simplejpeg  # libjpeg-turbo, several times faster than Pillow
+except ImportError:  # pragma: no cover
+    simplejpeg = None
 
 import usbmux
 
@@ -81,7 +87,8 @@ def reader(sock: socket.socket, injector: MouseInjector, stop: threading.Event) 
 
 
 # ---------------------------------------------------------------- mouse pointer overlay
-# Screen capture APIs leave the pointer out, so we draw one ourselves.
+# Screen capture APIs leave the pointer out, so we draw one ourselves, straight
+# into the numpy frame (much cheaper than going through PIL every frame).
 _ARROW = [(0, 0), (0, 17), (4, 13), (7, 20), (10, 19), (7, 12), (12, 12)]
 
 
@@ -96,70 +103,216 @@ def cursor_pos() -> tuple[int, int] | None:
     return pt.x, pt.y
 
 
-def draw_cursor(img: Image.Image, mon: dict, pos: tuple[int, int] | None) -> None:
+def make_cursor_masks(screen_h: int) -> tuple[np.ndarray, np.ndarray]:
+    """Boolean masks (fill, outline) for an arrow sized for this screen."""
+    k = max(1.0, screen_h / 1080) * 1.4
+    pts = [(px * k, py * k) for px, py in _ARROW]
+    w, h = int(13 * k) + 2, int(21 * k) + 2
+    fill = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(fill).polygon(pts, fill=255)
+    both = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(both).polygon(pts, fill=255, outline=255, width=max(1, int(k)))
+    f = np.array(fill) > 0
+    b = np.array(both) > 0
+    inner = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(inner).polygon(pts, fill=0, outline=255, width=max(1, int(k)))
+    return f & ~(np.array(inner) > 0), b
+
+
+def draw_cursor(frame: np.ndarray, mon: dict, pos: tuple[int, int] | None,
+                masks: tuple[np.ndarray, np.ndarray]) -> None:
+    """Draw in place on an HxWx4 BGRA frame."""
     if pos is None:
         return
     x, y = pos[0] - mon["left"], pos[1] - mon["top"]
-    if not (0 <= x < mon["width"] and 0 <= y < mon["height"]):
+    H, W = frame.shape[:2]
+    if not (0 <= x < W and 0 <= y < H):
         return
-    k = max(1.0, mon["height"] / 1080) * 1.4  # scale arrow with screen size
-    pts = [(x + px * k, y + py * k) for px, py in _ARROW]
-    d = ImageDraw.Draw(img)
-    d.polygon(pts, fill="white", outline="black", width=max(1, int(k)))
+    fill, outline = masks
+    h, w = min(outline.shape[0], H - y), min(outline.shape[1], W - x)
+    region = frame[y:y + h, x:x + w, :3]
+    region[outline[:h, :w]] = 0
+    region[fill[:h, :w]] = 255
+
+
+# ---------------------------------------------------------------- screen capture
+def _monitor_rect(hmonitor) -> tuple[int, int]:
+    import ctypes
+    import ctypes.wintypes
+
+    class MONITORINFO(ctypes.Structure):
+        _fields_ = [("cbSize", ctypes.c_ulong), ("rcMonitor", ctypes.wintypes.RECT),
+                    ("rcWork", ctypes.wintypes.RECT), ("dwFlags", ctypes.c_ulong)]
+    mi = MONITORINFO()
+    mi.cbSize = ctypes.sizeof(MONITORINFO)
+    ctypes.windll.user32.GetMonitorInfoW(hmonitor, ctypes.byref(mi))
+    return mi.rcMonitor.left, mi.rcMonitor.top
+
+
+class DxgiCapture:
+    """Desktop Duplication via dxcam: GPU copy, only returns frames when the screen changed."""
+
+    name = "DXGI"
+
+    def __init__(self, mon: dict):
+        import dxcam
+        factory = getattr(dxcam, "__factory")
+        for d_idx, outputs in enumerate(factory.outputs):
+            for o_idx, out in enumerate(outputs):
+                try:
+                    if _monitor_rect(out.hmonitor) == (mon["left"], mon["top"]):
+                        self.cam = dxcam.create(device_idx=d_idx, output_idx=o_idx,
+                                                output_color="BGRA", processor_backend="numpy")
+                        self.last = None
+                        return
+                except Exception:  # noqa: BLE001
+                    continue
+        raise RuntimeError("monitor not found among DXGI outputs")
+
+    def grab(self) -> tuple[np.ndarray | None, bool]:
+        """Returns (frame, changed). frame is the latest known frame."""
+        f = self.cam.grab()
+        if f is not None:
+            self.last = f
+            return f, True
+        return self.last, False
+
+
+class MssCapture:
+    """GDI fallback (slower, but works everywhere)."""
+
+    name = "GDI (mss)"
+
+    def __init__(self, mon: dict):
+        self.sct = _MSS()
+        self.mon = mon
+        self.last_raw = None
+
+    def grab(self) -> tuple[np.ndarray | None, bool]:
+        shot = self.sct.grab(self.mon)
+        raw = shot.bgra
+        changed = raw != self.last_raw
+        self.last_raw = raw
+        return np.frombuffer(raw, np.uint8).reshape(shot.height, shot.width, 4), changed
+
+
+def make_capture(mon: dict, force_mss: bool):
+    if sys.platform == "win32" and not force_mss:
+        try:
+            return DxgiCapture(mon)
+        except Exception as e:  # noqa: BLE001
+            print(f"DXGI capture unavailable ({e}); falling back to GDI.")
+    return MssCapture(mon)
+
+
+# ---------------------------------------------------------------- JPEG encoding
+def encode(frame: np.ndarray, quality: int, half: bool) -> bytes:
+    if half:
+        frame = frame[::2, ::2]
+    frame = np.ascontiguousarray(frame)
+    if simplejpeg is not None:
+        return simplejpeg.encode_jpeg(frame, quality=quality, colorspace="BGRA",
+                                      colorsubsampling="420", fastdct=True)
+    img = Image.frombuffer("RGB", (frame.shape[1], frame.shape[0]), frame.tobytes(),
+                           "raw", "BGRX", 0, 1)
+    buf = io.BytesIO()
+    img.save(buf, "JPEG", quality=quality)
+    return buf.getvalue()
 
 
 # ---------------------------------------------------------------- capture + send
-def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, scale: float,
-           touch: bool) -> None:
+def stream(sock: socket.socket, monitor_index: int, fps: int, quality: int, half: bool,
+           touch: bool, force_mss: bool) -> None:
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
     except OSError:
-        pass  # unix-socket usbmux (macOS/Linux) has no Nagle to turn off
+        pass  # unix-socket usbmux (macOS/Linux)
     with _MSS() as sct:
-        mon = sct.monitors[monitor_index]
-        print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']} "
-              f"at up to {fps} fps, JPEG quality {quality}. Ctrl+C to stop.")
-        stop = threading.Event()
-        if touch:
-            threading.Thread(target=reader, args=(sock, MouseInjector(mon), stop),
-                             daemon=True).start()
+        mon = dict(sct.monitors[monitor_index])
+    cap = make_capture(mon, force_mss)
+    print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
+          f"{' at half size' if half else ''}, up to {fps} fps, JPEG q{quality}, "
+          f"capture {cap.name}, encoder {'libjpeg-turbo' if simplejpeg else 'Pillow'}. Ctrl+C to stop.")
 
-        interval = 1.0 / fps
-        last_raw = None
-        last_pos = None
-        sent = 0
-        t_report = time.monotonic()
-        while not stop.is_set():
-            t0 = time.monotonic()
-            shot = sct.grab(mon)
-            raw = shot.bgra
-            pos = cursor_pos()
-            if raw != last_raw or pos != last_pos:  # skip identical frames when idle
-                last_raw, last_pos = raw, pos
-                img = Image.frombuffer("RGB", shot.size, raw, "raw", "BGRX", 0, 1).copy()
-                draw_cursor(img, mon, pos)
-                if scale != 1.0:
-                    img = img.resize((int(img.width * scale), int(img.height * scale)),
-                                     Image.BILINEAR)
-                buf = io.BytesIO()
-                img.save(buf, "JPEG", quality=quality)
-                data = buf.getvalue()
+    stop = threading.Event()
+    if touch:
+        threading.Thread(target=reader, args=(sock, MouseInjector(mon), stop), daemon=True).start()
+
+    # Sender thread: always sends the newest encoded frame, never queues stale ones.
+    slot: list[bytes | None] = [None]
+    cv = threading.Condition()
+    stats = {"send_ms": 0.0, "bytes": 0, "sent": 0}
+
+    def send_loop() -> None:
+        try:
+            while not stop.is_set():
+                with cv:
+                    while slot[0] is None and not stop.is_set():
+                        cv.wait(0.5)
+                    data, slot[0] = slot[0], None
+                if data is None:
+                    continue
+                t = time.perf_counter()
                 sock.sendall(_HDR.pack(MSG_FRAME, len(data)) + data)
-                sent += 1
-            now = time.monotonic()
-            if now - t_report >= 5:
-                print(f"  {sent / (now - t_report):.1f} fps sent")
-                sent, t_report = 0, now
-            time.sleep(max(0.0, interval - (time.monotonic() - t0)))
+                stats["send_ms"] += (time.perf_counter() - t) * 1000
+                stats["bytes"] += len(data)
+                stats["sent"] += 1
+        except OSError:
+            pass
+        stop.set()
+
+    threading.Thread(target=send_loop, daemon=True).start()
+
+    masks = make_cursor_masks(mon["height"])
+    interval = 1.0 / fps
+    last_pos = None
+    cap_ms = enc_ms = 0.0
+    encoded = dropped = 0
+    t_report = time.monotonic()
+    while not stop.is_set():
+        t0 = time.perf_counter()
+        frame, changed = cap.grab()
+        pos = cursor_pos()
+        t1 = time.perf_counter()
+        cap_ms += (t1 - t0) * 1000
+        if frame is not None and (changed or pos != last_pos):
+            last_pos = pos
+            if pos is not None:
+                frame = frame.copy()  # don't draw into the capture's cached frame
+                draw_cursor(frame, mon, pos, masks)
+            data = encode(frame, quality, half)
+            enc_ms += (time.perf_counter() - t1) * 1000
+            encoded += 1
+            with cv:
+                if slot[0] is not None:
+                    dropped += 1
+                slot[0] = data
+                cv.notify()
+        now = time.monotonic()
+        if now - t_report >= 5:
+            dt = now - t_report
+            n = max(encoded, 1)
+            sent = max(stats["sent"], 1)
+            print(f"  {stats['sent'] / dt:5.1f} fps sent | capture {cap_ms / max(1, encoded + 1):5.1f} ms"
+                  f" | encode {enc_ms / n:5.1f} ms | send {stats['send_ms'] / sent:5.1f} ms"
+                  f" | {stats['bytes'] / sent / 1024:6.0f} KB/frame"
+                  f" | {stats['bytes'] * 8 / dt / 1e6:5.1f} Mbit/s | dropped {dropped}")
+            cap_ms = enc_ms = 0.0
+            encoded = dropped = 0
+            stats.update(send_ms=0.0, bytes=0, sent=0)
+            t_report = now
+        time.sleep(max(0.0, interval - (time.perf_counter() - t0)))
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true", help="list monitors and iPads, then exit")
     ap.add_argument("--monitor", type=int, default=2, help="monitor number from --list (default 2)")
-    ap.add_argument("--fps", type=int, default=30)
+    ap.add_argument("--fps", type=int, default=60)
     ap.add_argument("--quality", type=int, default=70, help="JPEG quality 1-95")
-    ap.add_argument("--scale", type=float, default=1.0, help="downscale factor, e.g. 0.75")
+    ap.add_argument("--half", action="store_true", help="send at half resolution (4x less data)")
+    ap.add_argument("--gdi", action="store_true", help="force the slower GDI capture")
     ap.add_argument("--wifi", metavar="IP", help="connect over the network instead of USB")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--no-touch", action="store_true", help="ignore touches from the iPad")
@@ -185,7 +338,7 @@ def main() -> None:
             else:
                 sock = usbmux.connect(args.port)
             print("Connected to iPad.")
-            stream(sock, args.monitor, args.fps, args.quality, args.scale, not args.no_touch)
+            stream(sock, args.monitor, args.fps, args.quality, args.half, not args.no_touch, args.gdi)
         except KeyboardInterrupt:
             return
         except (OSError, usbmux.UsbmuxError) as e:

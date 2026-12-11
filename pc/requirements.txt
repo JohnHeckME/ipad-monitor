@@ -1,2 +1,6 @@
 mss>=9.0
 Pillow>=10.0
+numpy>=1.26
+simplejpeg>=1.7
+dxcam>=0.3; sys_platform == "win32"
+comtypes; sys_platform == "win32"
