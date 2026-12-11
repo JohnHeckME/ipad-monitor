@@ -19,7 +19,9 @@ final class FrameServer: ObservableObject {
     static let msgKeyframe: UInt8 = 6  // "decoder lost sync, send a keyframe"
     static let msgPen: UInt8 = 7       // Apple Pencil: phase, x, y, pressure 0...1, tiltX, tiltY (degrees)
     static let msgFinger: UInt8 = 9    // one of several fingers: id 0...4, phase, x, y
-    static let protocolVersion: UInt8 = 2
+    static let msgHeartbeat: UInt8 = 8 // iPad -> PC once a second, so the PC can spot a dead link
+    // 2 = H.264, 3 = heartbeats (PC may then drop the link after a few silent seconds)
+    static let protocolVersion: UInt8 = 3
 
     enum Mode { case waiting, jpeg, h264 }
 
@@ -51,22 +53,66 @@ final class FrameServer: ObservableObject {
 
     init(port: UInt16) { self.port = NWEndpoint.Port(rawValue: port)! }
 
+    private var heartbeat: DispatchSourceTimer?
+    private var running = false
+
+    /// Start (or restart) listening. Safe to call repeatedly, e.g. every time the app comes back.
     func start() {
-        guard listener == nil else { return }
+        queue.async { self.running = true; self.startListener() }
+    }
+
+    /// Called when the app goes to the background or the iPad locks: close the link cleanly
+    /// so the PC notices at once and keeps retrying until we're back.
+    func stop() {
+        queue.async {
+            self.running = false
+            self.heartbeat?.cancel()
+            self.heartbeat = nil
+            self.connection?.cancel()
+            self.connection = nil
+            self.listener?.cancel()
+            self.listener = nil
+            self.setStatus("Paused")
+        }
+    }
+
+    private func startListener() {
+        guard running, listener == nil else { return }
         do {
             let params = NWParameters.tcp
             params.allowLocalEndpointReuse = true
             let l = try NWListener(using: params, on: port)
             l.newConnectionHandler = { [weak self] conn in self?.accept(conn) }
             l.stateUpdateHandler = { [weak self] state in
-                if case .failed(let err) = state { self?.setStatus("Listener failed: \(err)") }
+                guard let self else { return }
+                if case .failed(let err) = state {
+                    // e.g. the port was taken back while we were suspended: try again shortly.
+                    self.setStatus("Listener failed (\(err)), retrying…")
+                    l.cancel()
+                    if self.listener === l { self.listener = nil }
+                    self.queue.asyncAfter(deadline: .now() + 1) { self.startListener() }
+                }
             }
             l.start(queue: queue)
             listener = l
-            setStatus("Waiting for PC on port \(port.rawValue)…")
+            setStatus("Waiting for PC…")
         } catch {
-            setStatus("Could not listen: \(error)")
+            setStatus("Could not listen (\(error)), retrying…")
+            queue.asyncAfter(deadline: .now() + 1) { self.startListener() }
         }
+        startHeartbeat()
+    }
+
+    private func startHeartbeat() {
+        guard heartbeat == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: queue)
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in
+            guard let self, let c = self.connection, c.state == .ready else { return }
+            self.send(Self.msgHeartbeat)
+        }
+        t.resume()
+        heartbeat = t
     }
 
     // MARK: - Connection
@@ -82,8 +128,11 @@ final class FrameServer: ObservableObject {
                 conn.send(content: Data([Self.msgHello, 0, 0, 0, 1, Self.protocolVersion]),
                           completion: .idempotent)
             case .failed, .cancelled:
-                self?.setStatus("Waiting for PC…")
-                DispatchQueue.main.async {
+                // Ignore the old link being closed because a newer one replaced it.
+                guard let self, self.connection === conn || self.connection == nil else { return }
+                if self.connection === conn { self.connection = nil }
+                if self.running { self.setStatus("Reconnecting…") }
+                DispatchQueue.main.async { [weak self] in
                     self?.image = nil
                     self?.mode = .waiting
                 }
