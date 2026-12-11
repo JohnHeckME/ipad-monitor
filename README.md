@@ -18,7 +18,8 @@ Windows PC                                            iPad
 
 * **The wired link** is Apple's usbmux service ("Apple Mobile Device Service"), which iTunes or the Apple Devices app installs on Windows. It lets a PC program open a TCP connection to a port on the iPad, carried over the cable. `pc/usbmux.py` speaks that protocol directly, so no extra tools are needed.
 * **The second monitor** comes from a virtual display driver. Windows only shows a real "extend" screen if it thinks a monitor is attached. The open-source [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) (IddCx) adds one. Without it, the app mirrors an existing screen, which is fine for a first test.
-* **The iPad app** (`ios/`) is a small SwiftUI app that listens on port 5050, shows incoming frames full screen, keeps the screen awake, and sends taps back as mouse clicks.
+* **The iPad app** (`ios/`) is a small SwiftUI app that listens on port 5050, shows incoming frames full screen, keeps the screen awake, and sends touches back to the PC.
+* **Touch input** (`pc/touchinput.py`): the sender injects iPad touches as real Windows touchscreen input, so the iPad behaves like a touch monitor. Swipe to scroll pages and lists (with momentum), tap to click, press and hold for right-click, drag a title bar to move a window. To select text, press and hold or double-tap a word, then drag the handles. `--input mouse` brings back the old behavior where a drag is a mouse drag (handy for drawing or dragging files).
 
 ## Setup
 
@@ -36,7 +37,7 @@ Apple only lets you install your own app if it's signed. Pick one:
 ### 3. Run it
 1. Open **iPad Monitor** on the iPad. It says "Waiting for PC".
 2. On the PC: `python pc/sender.py --monitor 1` (mirror) or `--monitor 2` (the virtual display, once installed).
-3. Tuning: `--fps 60` (default for H.264), `--bitrate 20` (Mbit/s), `--encoder h264_amf|h264_nvenc|h264_qsv|libx264`, `--codec jpeg` to force the old mode, `--half` if it stutters. Every 5 s the sender prints fps and how many ms capture, encode and send take.
+3. Tuning: `--fps 60` (default for H.264), `--bitrate 20` (Mbit/s), `--encoder h264_amf|h264_nvenc|h264_qsv|libx264`, `--codec jpeg` to force the old mode, `--half` if it stutters, `--input mouse` for mouse-style drags instead of touch. Every 5 s the sender prints fps and how many ms capture, encode and send take.
 4. `--wifi <iPad IP>` connects over the network instead, handy for testing.
 
 ## Phased plan
@@ -46,7 +47,7 @@ Apple only lets you install your own app if it's signed. Pick one:
 | 1 | Mirror a PC screen to the iPad over USB, JPEG frames, tap-to-click | Built here, PC side tested against a simulated iPad |
 | 2 | Real second monitor: install Virtual Display Driver, set it to 2360×1640 to match the iPad 10th gen | Needs your OK to install a driver |
 | 3 | Smoother video: H.264 at up to 60 fps, hardware encoder on the PC (AMD AMF, NVIDIA NVENC, Intel QSV, x264 fallback), hardware decode on the iPad. JPEG stays as fallback for older app versions | Done (v0.3) |
-| 4 | Polish: tray app / `.exe` with PyInstaller, Apple Pencil pressure, scrolling and right-click gestures, auto-start | Planned |
+| 4 | Polish: tray app / `.exe` with PyInstaller, Apple Pencil pressure, two-finger pinch zoom, auto-start. Touch scrolling and press-and-hold right-click are done (v0.4) | Planned |
 
 ## Limits to expect
 * The iPad 10th gen's USB-C port runs at USB 2 speed (480 Mbps). JPEG streaming gives roughly 20 to 30 fps at full resolution; `--half` helps. Fine for documents and chat, not for games. Phase 3 fixes most of that.
