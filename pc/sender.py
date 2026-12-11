@@ -190,20 +190,38 @@ def _monitor_rect(hmonitor) -> tuple[int, int]:
 
 
 class DxgiCapture:
-    """Desktop Duplication via dxcam: GPU copy, only returns frames when the screen changed."""
+    """Desktop Duplication via dxcam: GPU copy, only returns frames when the screen changed.
+
+    Windows can revoke duplication (UAC prompt, resolution change, full-screen app). dxcam
+    sometimes never recovers from that and just returns no frames, so if nothing has come
+    in for a few seconds we recreate the capture. On a truly static screen that costs one
+    extra frame every few seconds, which is harmless."""
 
     name = "DXGI"
+    STALE_AFTER = 3.0
 
     def __init__(self, mon: dict):
+        self.mon = mon
+        self.cam = None
+        self.last = None
+        self._open()
+
+    def _open(self) -> None:
         import dxcam
+        if self.cam is not None:
+            try:
+                self.cam.release()
+            except Exception:  # noqa: BLE001
+                pass
+            self.cam = None
         factory = getattr(dxcam, "__factory")
         for d_idx, outputs in enumerate(factory.outputs):
             for o_idx, out in enumerate(outputs):
                 try:
-                    if _monitor_rect(out.hmonitor) == (mon["left"], mon["top"]):
+                    if _monitor_rect(out.hmonitor) == (self.mon["left"], self.mon["top"]):
                         self.cam = dxcam.create(device_idx=d_idx, output_idx=o_idx,
                                                 output_color="BGRA", processor_backend="numpy")
-                        self.last = None
+                        self.last_new = time.monotonic()
                         return
                 except Exception:  # noqa: BLE001
                     continue
@@ -211,10 +229,22 @@ class DxgiCapture:
 
     def grab(self) -> tuple[np.ndarray | None, bool]:
         """Returns (frame, changed). frame is the latest known frame."""
-        f = self.cam.grab()
+        try:
+            f = self.cam.grab()
+        except Exception as e:  # noqa: BLE001
+            print(f"  capture error ({e}); restarting capture")
+            f = None
+            self.last_new = 0.0
+        now = time.monotonic()
         if f is not None:
-            self.last = f
+            self.last, self.last_new = f, now
             return f, True
+        if now - self.last_new > self.STALE_AFTER:
+            try:
+                self._open()
+            except Exception as e:  # noqa: BLE001
+                print(f"  capture restart failed ({e}); will retry")
+                self.last_new = now
         return self.last, False
 
 
@@ -357,7 +387,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true", help="list monitors and iPads, then exit")
     ap.add_argument("--monitor", type=int, default=2, help="monitor number from --list (default 2)")
-    ap.add_argument("--fps", type=int, default=60)
+    ap.add_argument("--fps", type=int, default=30)
     ap.add_argument("--quality", type=int, default=70, help="JPEG quality 1-95")
     ap.add_argument("--half", action="store_true", help="send at half resolution (4x less data)")
     ap.add_argument("--gdi", action="store_true", help="force the slower GDI capture")
