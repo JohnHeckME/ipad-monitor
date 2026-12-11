@@ -18,7 +18,7 @@ final class FrameServer: ObservableObject {
     static let msgH264: UInt8 = 5
     static let msgKeyframe: UInt8 = 6  // "decoder lost sync, send a keyframe"
     static let msgPen: UInt8 = 7       // Apple Pencil: phase, x, y, pressure 0...1, tiltX, tiltY (degrees)
-    static let msgFinger: UInt8 = 8    // one of several fingers: id 0...4, phase, x, y
+    static let msgFinger: UInt8 = 9    // one of several fingers: id 0...4, phase, x, y
     static let protocolVersion: UInt8 = 2
 
     enum Mode { case waiting, jpeg, h264 }

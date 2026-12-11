@@ -12,7 +12,7 @@ Wire format, both directions:  1 byte type | 4 bytes big-endian length | payload
                           Windows touch input (swipe scrolls), or as mouse with --input mouse
     iPad -> PC   type 7  Apple Pencil: phase, x, y, then float32 pressure 0..1 and
                           tilt x, y in degrees. Injected as a Windows pen
-    iPad -> PC   type 8  finger: 1 byte finger id (0-4), 1 byte phase, float32 x, y.
+    iPad -> PC   type 9  finger: 1 byte finger id (0-4), 1 byte phase, float32 x, y.
                           Several fingers at once, so pinch zoom works
     iPad -> PC   type 3  ack: done with one frame (empty payload)
     iPad -> PC   type 4  hello: app supports acks (1 byte version)
@@ -48,7 +48,7 @@ MSG_HELLO = 4   # iPad -> PC: app supports acks (payload: version; 2+ = H.264 to
 MSG_H264 = 5    # PC -> iPad: one H.264 access unit, Annex B
 MSG_KEYFRAME = 6  # iPad -> PC: decoder lost sync, please send a keyframe
 MSG_PEN = 7     # iPad -> PC: Apple Pencil with pressure and tilt
-MSG_FINGER = 8  # iPad -> PC: one of several fingers (pinch zoom etc.)
+MSG_FINGER = 9  # iPad -> PC: one of several fingers (pinch zoom etc.)
 MAX_IN_FLIGHT = 2  # frames sent but not yet shown; bounds latency to ~2 frames
 _HDR = struct.Struct(">BI")
 _TOUCH = struct.Struct(">Bff")
