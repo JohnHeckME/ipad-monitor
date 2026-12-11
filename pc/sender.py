@@ -404,8 +404,11 @@ def _stream_with(cap, sock, mon, monitor_index, fps, quality, half, input_mode,
             print(f"H.264 unavailable ({e}); using JPEG.")
         else:
             return stream_h264(sock, cap, mon, enc, fps or 60, half, flow, stop, monitor_index, bitrate)
-    elif codec == "h264":
-        print("This iPad app version can't decode H.264 yet; using JPEG. Update the iPad app.")
+    else:
+        why = ("forced with --codec jpeg" if codec == "jpeg" else
+               f"iPad app protocol v{flow.version}, H.264 needs v2+; update the iPad app"
+               if flow.hello_seen.is_set() else "no hello from the iPad app within 1.5 s")
+        print(f"Using JPEG: {why}.")
     fps = fps or 30
     print(f"Streaming monitor {monitor_index}: {mon['width']}x{mon['height']}"
           f"{' at half size' if half else ''}, up to {fps} fps, JPEG q{quality}, "
@@ -542,6 +545,12 @@ def stream_h264(sock, cap, mon, enc, fps, half, flow, stop, monitor_index, bitra
 
 
 def main() -> None:
+    # Print each line immediately, even when output goes to a file or pipe (log files were
+    # minutes behind because Python buffers redirected output).
+    try:
+        sys.stdout.reconfigure(line_buffering=True)
+    except AttributeError:
+        pass
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--list", action="store_true", help="list monitors and iPads, then exit")
     ap.add_argument("--monitor", type=int, default=2, help="monitor number from --list (default 2)")
@@ -594,7 +603,7 @@ def main() -> None:
                 sock.settimeout(None)
             else:
                 sock = usbmux.connect(args.port)
-            print("Connected to iPad.")
+            print(f"{time.strftime('%H:%M:%S')} Connected to iPad.")
             last_msg = None
             input_mode = "off" if args.no_touch else args.input
             stream(sock, args.monitor, args.fps, args.quality, args.half, input_mode, args.gdi,
