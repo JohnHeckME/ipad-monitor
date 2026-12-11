@@ -1,0 +1,25 @@
+# XcodeGen spec. On a Mac: `brew install xcodegen && xcodegen` creates iPadMonitor.xcodeproj.
+name: iPadMonitor
+options:
+  bundleIdPrefix: com.example   # change to your own reverse-domain prefix
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  iPadMonitor:
+    type: application
+    platform: iOS
+    sources: [iPadMonitor]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.ipadmonitor
+        TARGETED_DEVICE_FAMILY: "2"          # iPad only
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_UIRequiresFullScreen: YES
+        INFOPLIST_KEY_UIStatusBarHidden: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad: "UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown"
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Receives your PC's screen over the cable or Wi-Fi."
+        INFOPLIST_KEY_CFBundleDisplayName: "iPad Monitor"
+        MARKETING_VERSION: "0.1"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.9"

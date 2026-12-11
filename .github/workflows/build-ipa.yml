@@ -1,0 +1,22 @@
+# Builds an UNSIGNED .ipa on a GitHub-hosted Mac, so no Mac of your own is needed.
+# Download the artifact, then sign + install it from Windows with Sideloadly and your Apple ID.
+name: Build iPad app
+on: [workflow_dispatch, push]
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - working-directory: ios
+        run: |
+          xcodegen
+          xcodebuild -project iPadMonitor.xcodeproj -scheme iPadMonitor -configuration Release \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          mkdir -p Payload && cp -R build/Build/Products/Release-iphoneos/iPadMonitor.app Payload/
+          zip -qry iPadMonitor.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iPadMonitor-ipa
+          path: ios/iPadMonitor.ipa
